@@ -1,0 +1,334 @@
+# Applet Forge - GitLab CI/CD
+#
+#   lint ──> test ──> build ──> scan ──> publish ──> deploy ──> release
+#
+# Every merge request, push to the default branch and v*.*.* tag runs the full
+# quality and security gate. The image is built once, pushed under its commit
+# SHA, scanned, and only then promoted (re-tagged without a rebuild): `latest`
+# from the default branch, `vX.Y.Z` from a release tag. Tag pipelines also get
+# a manual, serialized production deploy with automatic rollback, and a GitLab
+# Release.
+#
+# Settings -> CI/CD -> Variables (all optional):
+#   KUBE_CONFIG   type "File": kubeconfig with rights on the appletforge namespace
+#   KUBE_CONTEXT  instead of KUBE_CONFIG, the context of a GitLab agent for Kubernetes
+#                 (<group>/<project>:<agent-name>)
+#   APP_URL       public URL for the post-deploy smoke test, e.g. https://forge.example.com
+# Without KUBE_CONFIG or KUBE_CONTEXT the deploy jobs are left out of the pipeline.
+# Settings -> Repository -> Deploy tokens: a token named `gitlab-deploy-token`
+# with read_registry lets the cluster pull this project's private image.
+
+workflow:
+  # One pipeline per change: merge-request pipelines for MRs, branch pipelines
+  # otherwise, never both for the same push.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages: [lint, test, build, scan, publish, deploy, release]
+
+include:
+  # GitLab-maintained scanners (all tiers): Semgrep-based SAST and gitleaks.
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+
+variables:
+  PYTHON_VERSION: "3.12"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_ROOT_USER_ACTION: ignore
+  AST_ENABLE_MR_PIPELINES: "true"   # run the included scanners in MR pipelines too
+  # The one image every later stage works with: immutable, tagged by commit.
+  IMAGE_SHA: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+  # Pinned tool versions (bump deliberately; downloads are checksum-verified).
+  DOCKER_VERSION: "29.10.2"
+  TRIVY_VERSION: "0.77.0"
+  KUBECTL_VERSION: "v1.38.0"
+  KUSTOMIZE_VERSION: "v5.8.3"
+  KUBECONFORM_VERSION: "v0.8.0"
+
+default:
+  interruptible: true          # a newer push cancels redundant running jobs
+  retry:
+    max: 1
+    when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure]
+
+# ---------- reusable job templates ----------------------------------------------
+
+.python:
+  image: python:${PYTHON_VERSION}-slim
+  cache:
+    key:
+      prefix: pip-py${PYTHON_VERSION}
+      files: [pyproject.toml]
+    paths: [.cache/pip]
+  before_script:
+    - python -m pip install -q --upgrade pip
+    - pip install -e ".[dev]"
+
+.docker:
+  image: docker:${DOCKER_VERSION}
+  services:
+    - name: docker:${DOCKER_VERSION}-dind
+      alias: docker
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+
+.k8s-tools:
+  image: alpine:3.25
+  before_script:
+    - apk add --no-cache curl
+    - cd /tmp
+    - curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+    - echo "$(curl -fsSL https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256)  kubectl" | sha256sum -c -
+    - install -m 0755 kubectl /usr/local/bin/kubectl
+    - KZ="kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+    - curl -fsSLO "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/${KZ}"
+    - curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/checksums.txt" | grep " ${KZ}$" | sha256sum -c -
+    - tar xzf "$KZ" -C /usr/local/bin kustomize
+    - curl -fsSLO "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+    - curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/CHECKSUMS" | grep " kubeconform-linux-amd64.tar.gz$" | sha256sum -c -
+    - tar xzf kubeconform-linux-amd64.tar.gz -C /usr/local/bin kubeconform
+    - cd "$CI_PROJECT_DIR"
+
+.release-tag:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+
+# ---------- lint ----------------------------------------------------------------
+
+lint:
+  extends: .python
+  stage: lint
+  needs: []
+  script:
+    # Code Quality report for the merge-request widget, then the real gate.
+    - ruff check --exit-zero --output-format=gitlab --output-file=gl-code-quality-report.json .
+    - ruff check .
+    - ruff format --check .
+    - mypy src
+  artifacts:
+    when: always
+    reports:
+      codequality: gl-code-quality-report.json
+
+k8s-validate:
+  extends: .k8s-tools
+  stage: lint
+  needs: []
+  script:
+    - |
+      for overlay in dev prod; do
+        echo "--- k8s/overlays/$overlay"
+        kustomize build "k8s/overlays/$overlay" | kubeconform -strict -summary -
+      done
+
+# ---------- test (plus the included sast / secret_detection jobs) ---------------
+
+test:
+  extends: .python
+  stage: test
+  needs: []
+  parallel:
+    matrix:
+      - PYTHON_VERSION: ["3.11", "3.12"]
+  before_script:
+    # The integration engine's tests drive real git repositories.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends git > /dev/null
+    - python -m pip install -q --upgrade pip
+    - pip install -e ".[dev]"
+  script:
+    - pytest --cov --cov-report=xml --cov-report=term --junitxml=junit.xml
+  coverage: '/TOTAL.+ ([0-9]{1,3}(?:\.[0-9]+)?%)/'
+  artifacts:
+    when: always
+    expire_in: 30 days
+    reports:
+      junit: junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+bandit:
+  extends: .python
+  stage: test
+  needs: []
+  script:
+    - bandit -c pyproject.toml -r src app
+
+pip-audit:
+  extends: .python
+  stage: test
+  needs: []
+  script:
+    - pip-audit --skip-editable --progress-spinner off
+
+# ---------- build ---------------------------------------------------------------
+
+build-image:
+  extends: .docker
+  stage: build
+  needs: [lint, test]
+  script:
+    - >
+      docker build --pull
+      --cache-from "$CI_REGISTRY_IMAGE:latest"
+      --build-arg BUILDKIT_INLINE_CACHE=1
+      --build-arg VERSION="${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}"
+      --build-arg VCS_REF="$CI_COMMIT_SHA"
+      --label org.opencontainers.image.source="$CI_PROJECT_URL"
+      --tag "$IMAGE_SHA" .
+    # Smoke test: the container must report healthy within a minute.
+    - docker run -d --name smoke -e METRICS_ENABLED=true "$IMAGE_SHA"
+    - |
+      for i in $(seq 1 30); do
+        if docker exec smoke python -m appletforge.healthcheck; then echo "healthy"; break; fi
+        if [ "$i" -eq 30 ]; then docker logs smoke; exit 1; fi
+        sleep 2
+      done
+    - docker push "$IMAGE_SHA"
+    # Hand the immutable digest to the deploy job.
+    - echo "IMAGE_REF=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE_SHA")" | tee build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+
+# ---------- scan ----------------------------------------------------------------
+
+container-scan:
+  stage: scan
+  needs: [build-image]
+  image:
+    name: aquasec/trivy:${TRIVY_VERSION}
+    entrypoint: [""]
+  variables:
+    GIT_STRATEGY: none
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+    TRIVY_CACHE_DIR: ".trivycache/"
+    TRIVY_NO_PROGRESS: "true"
+    # Vulnerabilities only: repository secrets are covered by secret_detection,
+    # and the secret scanner misreads SDK docstrings in site-packages as keys.
+    TRIVY_SCANNERS: vuln
+  cache:
+    key: trivy
+    paths: [.trivycache/]
+  script:
+    - trivy image --exit-code 0 --format template --template "@/contrib/gitlab.tpl" --output gl-container-scanning-report.json "$IMAGE_SHA"
+    - trivy image --exit-code 0 --format cyclonedx --output sbom.cdx.json "$IMAGE_SHA"
+    - trivy image --exit-code 0 --severity HIGH,CRITICAL "$IMAGE_SHA"
+    # Gate: fail on any CRITICAL vulnerability that has a fix available.
+    - trivy image --exit-code 1 --ignore-unfixed --severity CRITICAL "$IMAGE_SHA"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [sbom.cdx.json]
+    reports:
+      container_scanning: gl-container-scanning-report.json
+      cyclonedx: sbom.cdx.json
+
+# ---------- publish -------------------------------------------------------------
+
+publish-image:
+  extends: .docker
+  stage: publish
+  needs: [build-image, container-scan, bandit, pip-audit, k8s-validate]
+  variables:
+    GIT_STRATEGY: none
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+      variables:
+        PROMOTE_TAG: "$CI_COMMIT_TAG"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        PROMOTE_TAG: latest
+  script:
+    # Promote the scanned image by re-tagging it in the registry: no rebuild,
+    # so what ships is byte-for-byte what was tested.
+    - docker buildx imagetools create --tag "$CI_REGISTRY_IMAGE:$PROMOTE_TAG" "$IMAGE_SHA"
+    - echo "Published $CI_REGISTRY_IMAGE:$PROMOTE_TAG"
+
+# ---------- deploy (release tags, manual) ---------------------------------------
+
+.deploy:
+  extends: .k8s-tools
+  stage: deploy
+  interruptible: false
+  resource_group: production     # never two production changes at once
+  environment:
+    name: production
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/ && ($KUBE_CONFIG || $KUBE_CONTEXT)
+      when: manual               # the human approval gate
+  allow_failure: false           # manual + blocking: the pipeline waits for approval
+  variables:
+    NS: appletforge
+
+.cluster-login:
+  script:
+    - if [ -n "$KUBE_CONTEXT" ]; then kubectl config use-context "$KUBE_CONTEXT"; else export KUBECONFIG="$KUBE_CONFIG"; fi
+    - kubectl version
+
+deploy-production:
+  extends: .deploy
+  needs:
+    - job: build-image
+      artifacts: true            # IMAGE_REF (digest) from build.env
+    - publish-image
+  script:
+    - !reference [.cluster-login, script]
+    - kubectl apply -f k8s/base/namespace.yaml
+    - |
+      if [ -n "$CI_DEPLOY_USER" ]; then
+        kubectl -n "$NS" create secret docker-registry gitlab-registry \
+          --docker-server="$CI_REGISTRY" --docker-username="$CI_DEPLOY_USER" \
+          --docker-password="$CI_DEPLOY_PASSWORD" --dry-run=client -o yaml | kubectl apply -f -
+        kubectl -n "$NS" patch serviceaccount default \
+          -p '{"imagePullSecrets":[{"name":"gitlab-registry"}]}'
+      fi
+    - cd k8s/overlays/prod
+    - kustomize edit set image "appletforge=$IMAGE_REF"
+    - kustomize build . | kubectl apply -f -
+    - |
+      rollback() {
+        echo "$1 - rolling back to the previous revision"
+        kubectl -n "$NS" rollout undo deployment/appletforge
+        kubectl -n "$NS" rollout status deployment/appletforge --timeout=300s || true
+        exit 1
+      }
+      kubectl -n "$NS" rollout status deployment/appletforge --timeout=300s || rollback "Rollout failed"
+      if [ -n "$APP_URL" ]; then
+        curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "$APP_URL/_stcore/health" \
+          || rollback "Smoke test against $APP_URL failed"
+      fi
+    - echo "Deployed $IMAGE_REF"
+
+rollback-production:
+  extends: .deploy
+  needs: [deploy-production]
+  allow_failure: true            # optional: must not leave the pipeline blocked
+  script:
+    - !reference [.cluster-login, script]
+    - kubectl -n "$NS" rollout undo deployment/appletforge
+    - kubectl -n "$NS" rollout status deployment/appletforge --timeout=300s
+
+# ---------- release -------------------------------------------------------------
+
+release:
+  extends: .release-tag
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  needs: [publish-image]
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - echo "Creating release $CI_COMMIT_TAG"
+  release:
+    tag_name: "$CI_COMMIT_TAG"
+    name: "Applet Forge $CI_COMMIT_TAG"
+    description: "Container image: `$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG` (pipeline $CI_PIPELINE_URL)"

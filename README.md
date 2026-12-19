@@ -15,7 +15,7 @@ attribution and a license check.
 | **LLM** | Claude (`claude-opus-5-5`) through the Anthropic SDK today; Ollama, LM Studio, vLLM or any OpenAI-compatible endpoint by changing one env var |
 | **Web scraping** | TinyFish: **Search** (find applets on the open web), **Fetch** (READMEs, awesome-lists, docs as Markdown), **Agent** (browser agent that scouts a repo page) |
 | **Code source** | GitHub REST API: search, repo metadata, file trees, raw files |
-| **DevOps** | Docker (multi-stage, non-root), Compose profiles, Kubernetes + Kustomize overlays, GitHub Actions CI/CD, Prometheus + Grafana, pre-commit, Dependabot |
+| **DevOps** | Docker (multi-stage, non-root), Compose profiles, Kubernetes + Kustomize overlays, GitLab CI/CD (GitHub Actions mirror), Prometheus + Grafana, pre-commit, Dependabot |
 
 ---
 
@@ -120,8 +120,10 @@ than from Claude.
 | **Environment parity**: Compose with opt-in profiles (`local-llm`, `monitoring`) | [`docker-compose.yml`](docker-compose.yml) |
 | **Orchestration**: Deployment with startup/readiness/liveness probes, resource limits, restricted Pod Security, read-only root FS, PVC, Service, Ingress | [`k8s/base`](k8s/base) |
 | **Config per environment**: Kustomize overlays (dev: debug logging; prod: HPA, PDB, RWX storage, sticky sessions, rolling updates) | [`k8s/overlays`](k8s/overlays) |
-| **CI**: lint, format, type-check, tests on a Python matrix, coverage gate, SAST (Bandit), dependency CVEs (pip-audit), manifest validation (kubeconform), image build, container smoke test, Trivy scan with SARIF upload, publish to GHCR with SBOM + provenance | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
-| **CD**: semver tag → release image → manual approval (`production` environment) → `kubectl apply -k` pinned by digest → rollout wait → automatic `rollout undo` on failure → smoke test → GitHub Release | [`.github/workflows/cd.yml`](.github/workflows/cd.yml) |
+| **CI (GitLab)**: one pipeline per change (`workflow:rules`), DAG with `needs`, pip cache, lint + format + type-check with a Code Quality report, tests on a Python `parallel:matrix` with JUnit + Cobertura coverage in the MR, coverage gate, Bandit, pip-audit, GitLab SAST + Secret Detection templates, kubeconform, checksum-verified tool downloads | [`.gitlab-ci.yml`](.gitlab-ci.yml) |
+| **Build once, promote**: Docker-in-Docker build with registry layer cache, container smoke test, push by commit SHA, Trivy scan (GitLab container-scanning report + CycloneDX SBOM, gate on fixable CRITICAL), then re-tag the *same* image as `latest` / `vX.Y.Z` | [`.gitlab-ci.yml`](.gitlab-ci.yml) |
+| **CD (GitLab)**: semver tag → manual approval → `production` environment, serialized with `resource_group` → image pinned by digest (`dotenv` artifact) → rollout wait → automatic `rollout undo` on failure or failed smoke test → manual rollback job → GitLab Release | [`.gitlab-ci.yml`](.gitlab-ci.yml) |
+| **GitHub Actions mirror** of the same CI/CD (interim; GitLab is the primary pipeline) | [`.github/workflows/`](.github/workflows) |
 | **Observability**: JSON structured logs, Prometheus metrics (LLM latency/tokens/errors, external calls, integrations), provisioned Grafana dashboard | [`metrics.py`](src/appletforge/metrics.py), [`logging_setup.py`](src/appletforge/logging_setup.py), [`deploy/`](deploy) |
 | **Shift-left & supply chain**: pre-commit (ruff, gitleaks, private-key detection), Dependabot for pip, Actions, Docker and Compose | [`.pre-commit-config.yaml`](.pre-commit-config.yaml), [`.github/dependabot.yml`](.github/dependabot.yml) |
 | **GitOps-style change management**: every AI change is a commit on its own branch, reviewed as a diff, merged or discarded; failed applies roll back automatically | [`workspace.py`](src/appletforge/integration/workspace.py) |
@@ -165,16 +167,36 @@ kubectl -n appletforge port-forward svc/appletforge 8501:80
 Secrets are created out-of-band on purpose. In a real cluster, use Sealed Secrets or
 External Secrets instead.
 
-### CI/CD setup on GitHub
+### CI/CD setup on GitLab
 
-1. Push the repo. CI runs on every push and PR; pushes to `main` publish
-   `ghcr.io/<owner>/<repo>:latest` and `:sha-xxxxxxx`.
-2. For deployments, create an environment named `production` (Settings → Environments)
-   with required reviewers, and add a `KUBE_CONFIG_B64` secret (base64 kubeconfig).
-   Optionally set the `APP_URL` variable for the post-deploy smoke test.
-3. Set the image name in `k8s/overlays/prod/kustomization.yaml` and the host in its
-   Ingress patch.
-4. Tag a release: `git tag v0.1.0 && git push --tags`.
+1. Push to a GitLab project. The pipeline runs on every push, merge request and
+   `v*.*.*` tag. On GitLab.com, shared runners need a verified account, and the
+   Free tier includes a monthly quota of compute minutes.
+2. In merge requests you get test results, coverage and Code Quality findings.
+   The SAST, secret-detection, container-scanning and SBOM reports are stored as
+   job artifacts; GitLab's security dashboards for them need the Ultimate tier.
+3. Images go to the project's Container Registry (Deploy → Container Registry) as
+   `:<commit-sha>`, and are promoted to `:latest` from the default branch and
+   `:vX.Y.Z` from release tags. Add a cleanup policy there to expire old SHA tags.
+4. To enable deployments, under Settings → CI/CD → Variables add either
+   - `KUBE_CONFIG`: type **File**, a kubeconfig with rights on the `appletforge`
+     namespace; or
+   - `KUBE_CONTEXT`: the context of a GitLab agent for Kubernetes
+     (`<group>/<project>:<agent>`).
+
+   Optionally add `APP_URL` for the post-deploy smoke test. If you mark these
+   variables *Protected*, also protect the `v*` tags (Settings → Repository →
+   Protected tags) so that release pipelines can read them. For a private
+   registry, create a deploy token named `gitlab-deploy-token` with
+   `read_registry`; the deploy job turns it into the cluster's image-pull secret.
+5. Set the host in the Ingress patch in `k8s/overlays/prod/kustomization.yaml`.
+6. Tag a release with `git tag v0.1.0 && git push --tags`, then press ▶ on
+   `deploy-production` to approve it. `rollback-production` undoes the last
+   rollout, and GitLab's environment page can also re-deploy any earlier
+   release.
+
+The GitHub Actions workflows in `.github/workflows/` do the same jobs (they publish
+to GHCR and use a `KUBE_CONFIG_B64` secret) and stay as a mirror for now.
 
 ---
 
@@ -193,7 +215,8 @@ src/appletforge/
 tests/                  pytest suite (mocked HTTP, real git in temp dirs)
 k8s/                    Kustomize base + dev/prod overlays
 deploy/                 Prometheus + Grafana provisioning
-.github/                CI, CD, Dependabot
+.gitlab-ci.yml          GitLab CI/CD pipeline (primary)
+.github/                GitHub Actions mirror, Dependabot
 ```
 
 ## Testing
