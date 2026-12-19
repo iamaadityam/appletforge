@@ -141,11 +141,14 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: appletforge:ci
+          # Vulnerabilities only: repo secrets are covered by gitleaks, and the
+          # secret scanner misreads SDK docstrings in site-packages as keys.
+          scanners: vuln
           format: sarif
           output: trivy.sarif
           ignore-unfixed: true
           severity: CRITICAL,HIGH
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         if: always() && github.event_name != 'pull_request'
         # Code scanning needs a public repo or GitHub Advanced Security; the
         # Trivy gate below still enforces the policy either way.
@@ -156,6 +159,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: appletforge:ci
+          scanners: vuln
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL
