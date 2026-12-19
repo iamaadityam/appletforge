@@ -35,7 +35,7 @@ services:
 
   # ---- local LLM (future: replace the hosted API entirely) -------------------
   ollama:
-    image: ollama/ollama:0.5.4
+    image: ollama/ollama:0.40.22
     profiles: [local-llm]
     volumes:
       - ollama:/root/.ollama
@@ -44,7 +44,7 @@ services:
     restart: unless-stopped
 
   ollama-pull:
-    image: ollama/ollama:0.5.4
+    image: ollama/ollama:0.40.22
     profiles: [local-llm]
     depends_on: [ollama]
     environment:
