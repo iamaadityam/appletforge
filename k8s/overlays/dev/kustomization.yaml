@@ -1,0 +1,22 @@
+# Local cluster (kind / minikube / Docker Desktop):
+#   docker build -t appletforge:dev . && kind load docker-image appletforge:dev
+#   kubectl apply -k k8s/overlays/dev
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: appletforge
+    newName: appletforge
+    newTag: dev
+patches:
+  - target:
+      kind: ConfigMap
+      name: appletforge-config
+    patch: |-
+      - op: replace
+        path: /data/APP_ENV
+        value: development
+      - op: replace
+        path: /data/LOG_LEVEL
+        value: DEBUG

@@ -1,0 +1,89 @@
+# Local environment that mirrors production.
+#
+#   docker compose up --build                         # app only (hosted Claude)
+#   docker compose --profile local-llm up --build     # + Ollama local model
+#   docker compose --profile monitoring up --build    # + Prometheus + Grafana
+#
+name: appletforge
+
+services:
+  app:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: appletforge:${VERSION:-dev}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_JSON: "true"
+      WORKSPACE_ROOT: /data/workspaces
+      OLLAMA_BASE_URL: http://ollama:11434
+    ports:
+      - "8501:8501"   # UI
+      - "9108:9108"   # Prometheus metrics
+    volumes:
+      - workspaces:/data/workspaces
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2g
+
+  # ---- local LLM (future: replace the hosted API entirely) -------------------
+  ollama:
+    image: ollama/ollama:0.5.4
+    profiles: [local-llm]
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "11434:11434"
+    restart: unless-stopped
+
+  ollama-pull:
+    image: ollama/ollama:0.5.4
+    profiles: [local-llm]
+    depends_on: [ollama]
+    environment:
+      OLLAMA_HOST: ollama:11434
+    entrypoint: ["/bin/sh", "-c", "sleep 3 && ollama pull ${OLLAMA_MODEL:-qwen2.5-coder:7b}"]
+    restart: "no"
+
+  # ---- observability -------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: [monitoring]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    profiles: [monitoring]
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+volumes:
+  workspaces:
+  ollama:
+  prometheus-data:
+  grafana-data:

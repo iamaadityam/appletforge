@@ -1,0 +1,18 @@
+# Non-secret configuration. Secrets (API keys) live in the `appletforge-secrets`
+# Secret, created out-of-band (see README) or by External Secrets / Sealed Secrets.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: appletforge-config
+data:
+  APP_ENV: production
+  LOG_LEVEL: INFO
+  LOG_JSON: "true"
+  LLM_PROVIDER: anthropic
+  CLAUDE_MODEL: claude-opus-5-5
+  CLAUDE_REASONING_EFFORT: high
+  OLLAMA_BASE_URL: http://ollama.appletforge.svc.cluster.local:11434
+  OLLAMA_MODEL: qwen2.5-coder:7b
+  WORKSPACE_ROOT: /data/workspaces
+  METRICS_ENABLED: "true"
+  METRICS_PORT: "9108"

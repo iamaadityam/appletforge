@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+junit.xml
+
+# Secrets & local config (never commit these)
+.env
+.env.*
+!.env.example
+*.pem
+kubeconfig*
+k8s/**/secrets.env
+
+# Projects the chatbot edits
+workspaces/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

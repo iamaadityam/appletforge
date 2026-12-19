@@ -1,0 +1,47 @@
+# Production: image pinned by the CD pipeline (`kustomize edit set image`),
+# shared RWX storage + sticky sessions so the HPA can add replicas safely.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - hpa.yaml
+  - pdb.yaml
+images:
+  - name: appletforge
+    newName: ghcr.io/your-org/appletforge
+    newTag: latest
+patches:
+  - target:
+      kind: Deployment
+      name: appletforge
+    patch: |-
+      - op: replace
+        path: /spec/strategy
+        value:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+  - target:
+      kind: PersistentVolumeClaim
+      name: appletforge-workspaces
+    patch: |-
+      - op: replace
+        path: /spec/accessModes
+        value: [ReadWriteMany]
+      - op: add
+        path: /spec/storageClassName
+        value: nfs-client  # any RWX class: EFS, Azure Files, Filestore, NFS
+  - target:
+      kind: Ingress
+      name: appletforge
+    patch: |-
+      - op: add
+        path: /metadata/annotations/nginx.ingress.kubernetes.io~1affinity
+        value: cookie
+      - op: add
+        path: /metadata/annotations/nginx.ingress.kubernetes.io~1session-cookie-name
+        value: appletforge-affinity
+      - op: replace
+        path: /spec/rules/0/host
+        value: appletforge.example.com

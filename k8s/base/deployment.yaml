@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: appletforge
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    # RWO volume: the old pod must release it before the new one mounts it.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: appletforge
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: appletforge
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9108"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: appletforge:latest  # rewritten by kustomize `images:` / CD pipeline
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8501
+            - name: metrics
+              containerPort: 9108
+          envFrom:
+            - configMapRef:
+                name: appletforge-config
+            - secretRef:
+                name: appletforge-secrets
+                optional: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          startupProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: workspaces
+              mountPath: /data/workspaces
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/app
+      volumes:
+        - name: workspaces
+          persistentVolumeClaim:
+            claimName: appletforge-workspaces
+        - name: tmp
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
